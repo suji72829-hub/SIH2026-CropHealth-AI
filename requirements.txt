@@ -6,4 +6,5 @@ torchvision==0.24.0+cpu
 ultralytics>=8.3.0
 gradio>=5.0,<6.0
 pandas>=2.0
+folium
 
