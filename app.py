@@ -4,93 +4,34 @@ os.environ["MKL_NUM_THREADS"] = "1"
 
 import re
 import gc
+import html
+from functools import lru_cache
+from datetime import datetime
+
 import pandas as pd
 import requests
 import folium
 import torch
 import gradio as gr
-from datetime import datetime
 
-# Keep CPU memory/thread usage lower on small hosting instances.
+# -------------------- CPU SETTINGS --------------------
 torch.set_num_threads(1)
 try:
     torch.set_num_interop_threads(1)
 except RuntimeError:
     pass
 
+# -------------------- FILES / MODELS --------------------
 REPORT_FILE = "sih_crop_health_reports.csv"
 FOLLOWUP_FILE = "sih_crop_followup.csv"
 FEEDBACK_FILE = "sih_ai_feedback.csv"
+DISEASE_MODEL_FILE = "plant_disease_efficientnet_b0.pth"
+PEST_MODEL_FILE = "best (1).pt"
 
-# =========================
-# MEMORY-SAFE MODEL INFERENCE
-# Models are loaded only when needed and one at a time.
-# =========================
-def predict_disease(img):
-    from torchvision import models, transforms
-
-    transform = transforms.Compose([
-        transforms.Resize((224, 224)),
-        transforms.ToTensor(),
-        transforms.Normalize(
-            [0.485, 0.456, 0.406],
-            [0.229, 0.224, 0.225]
-        )
-    ])
-
-    model = models.efficientnet_b0(weights=None)
-    model.classifier[1] = torch.nn.Linear(
-        model.classifier[1].in_features, 38
-    )
-
-    state = torch.load(
-        "plant_disease_efficientnet_b0.pth",
-        map_location="cpu",
-        weights_only=True
-    )
-    model.load_state_dict(state)
-    del state
-    model.eval()
-
-    image_tensor = transform(img).unsqueeze(0)
-    with torch.inference_mode():
-        output = model(image_tensor)
-        probabilities = torch.softmax(output, dim=1)
-        confidence, predicted = torch.max(probabilities, 1)
-        disease_index = int(predicted.item())
-        disease_confidence = float(confidence.item())
-
-    del image_tensor, output, probabilities, confidence, predicted, model
-    gc.collect()
-    return disease_index, disease_confidence
-
-
-def predict_pest(img):
-    from ultralytics import YOLO
-
-    model = YOLO("best (1).pt")
-    results = model.predict(
-        source=img,
-        imgsz=320,
-        conf=0.25,
-        max_det=3,
-        device="cpu",
-        verbose=False
-    )
-
-    pest_name = "No pest detected"
-    pest_confidence = 0.0
-
-    if results and results[0].boxes is not None and len(results[0].boxes) > 0:
-        boxes = results[0].boxes
-        best_index = int(torch.argmax(boxes.conf).item())
-        pest_confidence = float(boxes.conf[best_index].item())
-        pest_id = int(boxes.cls[best_index].item())
-        pest_name = results[0].names[pest_id]
-
-    del results, model
-    gc.collect()
-    return pest_name, pest_confidence
+language_options = [
+    "English", "தமிழ்", "हिन्दी", "తెలుగు", "ಕನ್ನಡ", "മലയാളം",
+    "বাংলা", "मराठी", "ગુજરાતી", "ਪੰਜਾਬੀ", "ଓଡ଼ିଆ"
+]
 
 classes = [
     'Apple___Apple_scab','Apple___Black_rot','Apple___Cedar_apple_rust',
@@ -113,402 +54,240 @@ classes = [
     'Tomato___healthy'
 ]
 CONFIDENCE_THRESHOLD = 0.70
+LAST_ANALYSIS_DATA = {}
+
+# -------------------- MULTILINGUAL TEXT --------------------
+# deep-translator is used for translating complete interface/output text.
+# If translation service is unavailable, the app safely falls back to English.
+@lru_cache(maxsize=1200)
+def translate_text(text, language):
+    text = str(text or "")
+    if language == "English" or not text.strip():
+        return text
+    try:
+        from deep_translator import GoogleTranslator
+        return GoogleTranslator(source="auto", target=LANGUAGE_CODES[language]).translate(text)
+    except Exception as exc:
+        print("Translation service unavailable:", exc)
+        return text
+
+LANGUAGE_CODES = {
+    "தமிழ்": "ta", "हिन्दी": "hi", "తెలుగు": "te", "ಕನ್ನಡ": "kn",
+    "മലയാളം": "ml", "বাংলা": "bn", "मराठी": "mr", "ગુજરાતી": "gu",
+    "ਪੰਜਾਬੀ": "pa", "ଓଡ଼ିଆ": "or"
+}
+
+def tr(text, language):
+    return translate_text(text, language)
+
+# -------------------- MODEL PREDICTION --------------------
+def predict_disease(img):
+    from torchvision import models, transforms
+    if not os.path.exists(DISEASE_MODEL_FILE):
+        raise FileNotFoundError(f"Missing model file: {DISEASE_MODEL_FILE}")
+
+    transform = transforms.Compose([
+        transforms.Resize((224, 224)),
+        transforms.ToTensor(),
+        transforms.Normalize([0.485, 0.456, 0.406],
+                             [0.229, 0.224, 0.225])
+    ])
+    model = models.efficientnet_b0(weights=None)
+    model.classifier[1] = torch.nn.Linear(model.classifier[1].in_features, len(classes))
+    state = torch.load(DISEASE_MODEL_FILE, map_location="cpu", weights_only=True)
+    model.load_state_dict(state)
+    model.eval()
+
+    image_tensor = transform(img.convert("RGB")).unsqueeze(0)
+    with torch.inference_mode():
+        probabilities = torch.softmax(model(image_tensor), dim=1)
+        confidence, predicted = torch.max(probabilities, 1)
+        disease_index = int(predicted.item())
+        disease_confidence = float(confidence.item())
+
+    del state, image_tensor, probabilities, confidence, predicted, model
+    gc.collect()
+    return disease_index, disease_confidence
 
 
+def predict_pest(img):
+    from ultralytics import YOLO
+    if not os.path.exists(PEST_MODEL_FILE):
+        raise FileNotFoundError(f"Missing model file: {PEST_MODEL_FILE}")
+
+    model = YOLO(PEST_MODEL_FILE)
+    results = model.predict(source=img, imgsz=320, conf=0.25,
+                            max_det=3, device="cpu", verbose=False)
+    pest_name, pest_confidence = "No pest detected", 0.0
+
+    if results and results[0].boxes is not None and len(results[0].boxes) > 0:
+        boxes = results[0].boxes
+        best_index = int(torch.argmax(boxes.conf).item())
+        pest_confidence = float(boxes.conf[best_index].item())
+        pest_id = int(boxes.cls[best_index].item())
+        pest_name = results[0].names[pest_id]
+
+    del results, model
+    gc.collect()
+    return pest_name, pest_confidence
+
+# -------------------- RISK / ADVISORY --------------------
 def get_weather_risk(temperature, humidity, rainfall):
-
     if humidity >= 80 and rainfall >= 10:
         return "🔴 HIGH RISK"
-
-    elif humidity >= 65 or rainfall >= 5:
+    if humidity >= 65 or rainfall >= 5:
         return "🟡 MEDIUM RISK"
-
-    else:
-        return "🟢 LOW RISK"
+    return "🟢 LOW RISK"
 
 
-
-def calculate_overall_risk(
-    disease_confidence,
-    pest_confidence,
-    weather_risk
-):
-    score = 0
-
-    if disease_confidence < 0.70:
-        score += 40
-    elif disease_confidence < 0.85:
-        score += 25
-    else:
-        score += 10
-
+def calculate_overall_risk(disease_confidence, pest_confidence, weather_risk):
+    score = 40 if disease_confidence < 0.70 else 25 if disease_confidence < 0.85 else 10
     if pest_confidence > 0:
         score += 30
-
-    if "HIGH" in weather_risk:
-        score += 30
-    elif "MEDIUM" in weather_risk:
-        score += 20
-    else:
-        score += 5
-
+    score += 30 if "HIGH" in weather_risk else 20 if "MEDIUM" in weather_risk else 5
     if score >= 70:
         risk = "🔴 HIGH CROP RISK"
     elif score >= 40:
         risk = "🟡 MEDIUM CROP RISK"
     else:
         risk = "🟢 LOW CROP RISK"
-
     return score, risk
 
 
-
-def generate_farmer_alert(risk_level):
-
+def generate_farmer_alert(risk_level, language="English"):
     if "HIGH" in risk_level:
-        return """
-🚨 FARMER ALERT
-
-⚠️ High crop risk detected!
-
-🔍 Increase crop monitoring immediately.
-🌱 Inspect affected plants.
-🔬 Expert validation is recommended.
-📞 Contact the nearest agricultural expert if symptoms spread.
-"""
-
+        text = ("🚨 FARMER ALERT\n\n⚠️ High crop risk detected!\n"
+                "🔍 Increase crop monitoring immediately.\n🌱 Inspect affected plants.\n"
+                "🔬 Expert validation is recommended.\n"
+                "📞 Contact an agricultural expert if symptoms spread.")
     elif "MEDIUM" in risk_level:
-        return """
-⚠️ FARMER ALERT
-
-🟡 Medium crop risk detected.
-
-🌱 Monitor the crop regularly.
-🔍 Check for disease and pest symptoms.
-🌦️ Continue monitoring weather conditions.
-"""
-
+        text = ("⚠️ FARMER ALERT\n\n🟡 Medium crop risk detected.\n"
+                "🌱 Monitor the crop regularly.\n🔍 Check for disease and pest symptoms.\n"
+                "🌦️ Continue monitoring weather conditions.")
     else:
-        return """
-✅ FARMER STATUS
-
-🟢 Low crop risk detected.
-
-🌱 Continue regular crop monitoring
-and preventive crop management.
-"""
+        text = ("✅ FARMER STATUS\n\n🟢 Low crop risk detected.\n"
+                "🌱 Continue regular crop monitoring and preventive crop management.")
+    return tr(text, language)
 
 
-def generate_advisory(disease, pest, weather_risk):
-    advice = []
-
+def generate_advisory(disease, pest, weather_risk, language="English"):
     if "healthy" not in disease.lower():
-        advice.append(
-            f"🦠 Disease: {disease}\n"
-            "Remove affected plant parts and monitor the crop regularly."
-        )
+        disease_text = f"🦠 Disease: {disease}\nRemove affected plant parts and monitor the crop regularly."
     else:
-        advice.append(
-            "🦠 Disease: No major disease indicated.\n"
-            "Continue regular crop monitoring."
-        )
+        disease_text = "🦠 Disease: No major disease indicated.\nContinue regular crop monitoring."
 
     if pest != "No pest detected":
-        advice.append(
-            f"🐛 Pest: {pest}\n"
-            "Inspect affected plants and consider appropriate integrated pest management."
-        )
+        pest_text = f"🐛 Pest: {pest}\nInspect affected plants and consider appropriate integrated pest management."
     else:
-        advice.append(
-            "🐛 Pest: No pest detected.\n"
-            "Continue regular monitoring."
-        )
+        pest_text = "🐛 Pest: No pest detected.\nContinue regular monitoring."
 
     if "HIGH" in weather_risk:
-        advice.append(
-            "🌦️ Weather: HIGH RISK\n"
-            "Increase field monitoring and consider expert validation."
-        )
+        weather_text = "🌦️ Weather: HIGH RISK\nIncrease field monitoring and consider expert validation."
     elif "MEDIUM" in weather_risk:
-        advice.append(
-            "🌦️ Weather: MEDIUM RISK\n"
-            "Monitor the crop closely during the coming period."
-        )
+        weather_text = "🌦️ Weather: MEDIUM RISK\nMonitor the crop closely during the coming period."
     else:
-        advice.append(
-            "🌦️ Weather: LOW RISK\n"
-            "Continue preventive crop management."
-        )
+        weather_text = "🌦️ Weather: LOW RISK\nContinue preventive crop management."
 
-    return "\n\n".join(advice)
-
-
-
-language_options = [
-    "English",
-    "தமிழ்",
-    "हिन्दी",
-    "తెలుగు",
-    "ಕನ್ನಡ",
-    "മലയാളം",
-    "বাংলা",
-    "मराठी",
-    "ગુજરાતી",
-    "ਪੰਜਾਬੀ",
-    "ଓଡ଼ିଆ"
-]
+    advice = "🌱 CROP HEALTH ADVISORY\n\n" + "\n\n".join(
+        [disease_text, pest_text, weather_text,
+         "🛡️ Use only locally registered agricultural products according to their label and expert advice."]
+    )
+    return tr(advice, language)
 
 
-def get_multilingual_advisory(disease, pest, weather_risk, language):
+def generate_referral(disease_confidence, overall_risk, language="English"):
+    try:
+        confidence = float(disease_confidence)
+    except (TypeError, ValueError):
+        confidence = 0.0
 
-    if language == "English":
-        return generate_advisory(disease, pest, weather_risk)
+    if confidence < 0.70:
+        text = ("🧑‍🔬 EXPERT / LAB REFERRAL\n\n⚠️ AI diagnosis confidence is low.\n"
+                "• Take a clear photo of the affected plant.\n"
+                "• Consult an agricultural extension officer.\n"
+                "• Submit a plant sample to a laboratory if required.\n"
+                "• Do not apply pesticides based only on the AI prediction.")
+    elif "HIGH" in str(overall_risk).upper():
+        text = ("🧑‍🔬 EXPERT / LAB REFERRAL\n\n🔴 High crop risk detected.\n"
+                "• Contact an agricultural expert for confirmation.\n"
+                "• Consider laboratory testing if the disease is unclear.\n"
+                "• Follow expert advice before applying chemical inputs.")
+    else:
+        text = ("🧑‍🔬 EXPERT / LAB REFERRAL\n\n✅ No immediate laboratory referral required.\n"
+                "Continue regular crop monitoring, IPM practices and weather-risk monitoring.")
+    return tr(text, language)
 
-    translations = {
-        "தமிழ்": ("🌱 பயிர் சுகாதார ஆலோசனை",
-                  "நோய்", "பூச்சி", "வானிலை அபாயம்",
-                  "பாதிக்கப்பட்ட தாவரப் பகுதிகளை அகற்றி, பயிரை தொடர்ந்து கண்காணிக்கவும்."),
 
-        "हिन्दी": ("🌱 फसल स्वास्थ्य सलाह",
-                   "रोग", "कीट", "मौसम जोखिम",
-                   "प्रभावित पौधों के हिस्सों को हटाएं और फसल की नियमित निगरानी करें।"),
-
-        "తెలుగు": ("🌱 పంట ఆరోగ్య సలహా",
-                    "వ్యాధి", "పురుగు", "వాతావరణ ప్రమాదం",
-                    "ప్రభావిత మొక్కల భాగాలను తొలగించి పంటను పర్యవేక్షించండి."),
-
-        "ಕನ್ನಡ": ("🌱 ಬೆಳೆ ಆರೋಗ್ಯ ಸಲಹೆ",
-                   "ರೋಗ", "ಕೀಟ", "ಹವಾಮಾನ ಅಪಾಯ",
-                   "ಬಾಧಿತ ಸಸ್ಯ ಭಾಗಗಳನ್ನು ತೆಗೆದುಹಾಕಿ ಮತ್ತು ಬೆಳೆಯನ್ನು ನಿಯಮಿತವಾಗಿ ಪರಿಶೀಲಿಸಿ."),
-
-        "മലയാളം": ("🌱 വിള ആരോഗ്യ ഉപദേശം",
-                    "രോഗം", "കീടം", "കാലാവസ്ഥാ അപകടസാധ്യത",
-                    "ബാധിച്ച സസ്യഭാഗങ്ങൾ നീക്കം ചെയ്ത് വിള നിരീക്ഷിക്കുക."),
-
-        "বাংলা": ("🌱 ফসল স্বাস্থ্য পরামর্শ",
-                   "রোগ", "পোকা", "আবহাওয়ার ঝুঁকি",
-                   "আক্রান্ত উদ্ভিদের অংশ সরিয়ে ফেলুন এবং নিয়মিত ফসল পর্যবেক্ষণ করুন।"),
-
-        "मराठी": ("🌱 पीक आरोग्य सल्ला",
-                   "रोग", "कीड", "हवामानाचा धोका",
-                   "बाधित झाडांचे भाग काढून टाका आणि पिकाचे नियमित निरीक्षण करा."),
-
-        "ગુજરાતી": ("🌱 પાક આરોગ્ય સલાહ",
-                     "રોગ", "જીવાત", "હવામાન જોખમ",
-                     "અસરગ્રસ્ત છોડના ભાગોને દૂર કરો અને પાકનું નિયમિત નિરીક્ષણ કરો."),
-
-        "ਪੰਜਾਬੀ": ("🌱 ਫਸਲ ਸਿਹਤ ਸਲਾਹ",
-                    "ਬਿਮਾਰੀ", "ਕੀੜਾ", "ਮੌਸਮ ਦਾ ਖਤਰਾ",
-                    "ਪ੍ਰਭਾਵਿਤ ਪੌਦਿਆਂ ਦੇ ਹਿੱਸੇ ਹਟਾਓ ਅਤੇ ਫਸਲ ਦੀ ਨਿਯਮਿਤ ਨਿਗਰਾਨੀ ਕਰੋ."),
-
-        "ଓଡ଼ିଆ": ("🌱 ଫସଲ ସ୍ୱାସ୍ଥ୍ୟ ପରାମର୍ଶ",
-                   "ରୋଗ", "କୀଟ", "ପାଣିପାଗ ଜୋଖିମ",
-                   "ଆକ୍ରାନ୍ତ ଗଛର ଅଂଶଗୁଡ଼ିକୁ ବାହାର କରନ୍ତୁ ଏବଂ ଫସଲକୁ ନିୟମିତ ନିରୀକ୍ଷଣ କରନ୍ତୁ.")
-    }
-
-    if language in translations:
-        title, disease_label, pest_label, weather_label, advice = translations[language]
-
-        return f"""
-{title}
-
-🦠 {disease_label}: {disease}
-🐛 {pest_label}: {pest}
-🌦️ {weather_label}: {weather_risk}
-
-💊 பரிந்துரை / Advice:
-{advice}
-
-🐛 Pest management:
-Use integrated pest management and continue regular monitoring.
-
-🔬 Expert validation:
-Contact an agricultural expert if the risk is high.
-"""
-    return generate_advisory(disease, pest, weather_risk)
-    
 def complete_analysis(img, language, latitude, longitude):
+    global LAST_ANALYSIS_DATA
+    LAST_ANALYSIS_DATA = {}
     if img is None:
-        return (
-            "⚠️ Please upload a crop image.",
-            "",
-            "",
-            "",
-            "",
-            "",
-            "⚠️ Please upload an image."
-        )
+        msg = tr("⚠️ Please upload a crop image.", language)
+        return msg, "", "", "", "", "<p>Location not available.</p>", msg
 
     try:
-
-        # =================================================
-        # 1. DISEASE DETECTION
-        # =================================================
-
         disease_index, disease_conf = predict_disease(img)
-        disease = classes[disease_index]
+        disease = classes[disease_index] if 0 <= disease_index < len(classes) else "Unknown"
 
+        validation = ("✅ Prediction confidence acceptable." if disease_conf >= CONFIDENCE_THRESHOLD
+                      else "⚠️ Uncertain prediction. Expert validation recommended.")
 
-        # =================================================
-        # 2. EXPERT VALIDATION
-        # =================================================
-
-        if disease_conf >= CONFIDENCE_THRESHOLD:
-            validation = "✅ Prediction confidence acceptable."
-        else:
-            validation = (
-                "⚠️ Uncertain prediction\n"
-                "🔬 Expert validation recommended."
-            )
-
-
-        # =================================================
-        # 3. PEST DETECTION
-        # =================================================
-
-        pest_name = "No pest detected"
-        pest_conf = 0.0
-
+        pest_name, pest_conf = "No pest detected", 0.0
         try:
-            # Large phone photos can consume substantial RAM; cap the
-            # detection input while preserving enough detail for YOLO.
-            pest_image = img.copy()
+            pest_image = img.convert("RGB").copy()
             pest_image.thumbnail((640, 640))
             pest_name, pest_conf = predict_pest(pest_image)
             del pest_image
-        except Exception as e:
-            print("⚠️ Pest detection error:", e)
+        except Exception as exc:
+            print("Pest detection error:", exc)
+            validation += "\n⚠️ Pest detection unavailable."
 
-
-        # =================================================
-        # 4. WEATHER
-        # =================================================
-
-        temperature = 0.0
-        humidity = 0.0
-        rainfall = 0.0
+        temperature = humidity = rainfall = 0.0
         weather_risk = "⚠️ Weather unavailable"
-
+        lat = lon = None
         try:
-
-            latitude = float(latitude)
-            longitude = float(longitude)
-
-            url = (
-                "https://api.open-meteo.com/v1/forecast?"
-                f"latitude={latitude}&"
-                f"longitude={longitude}&"
-                "current="
-                "temperature_2m,"
-                "relative_humidity_2m,"
-                "rain"
-            )
-
+            lat, lon = float(latitude), float(longitude)
+            if not (-90 <= lat <= 90 and -180 <= lon <= 180):
+                raise ValueError("Latitude/longitude is outside the valid range.")
             response = requests.get(
-                url,
-                timeout=3
+                "https://api.open-meteo.com/v1/forecast",
+                params={"latitude": lat, "longitude": lon,
+                        "current": "temperature_2m,relative_humidity_2m,rain"},
+                timeout=8
             )
+            response.raise_for_status()
+            current = response.json().get("current", {})
+            temperature = float(current.get("temperature_2m", 0) or 0)
+            humidity = float(current.get("relative_humidity_2m", 0) or 0)
+            rainfall = float(current.get("rain", 0) or 0)
+            weather_risk = get_weather_risk(temperature, humidity, rainfall)
+        except Exception as exc:
+            print("Weather error:", exc)
 
-            weather = response.json()
+        risk_score, risk_level = calculate_overall_risk(disease_conf, pest_conf, weather_risk)
+        LAST_ANALYSIS_DATA = {
+            "Latitude": lat, "Longitude": lon, "Language": language,
+            "Disease": disease, "Disease_Confidence": disease_conf,
+            "Pest": pest_name, "Pest_Confidence": pest_conf,
+            "Temperature_C": temperature, "Humidity_Percent": humidity,
+            "Rainfall_mm": rainfall, "Weather_Risk": weather_risk,
+            "Risk_Score": risk_score, "Risk_Level": risk_level
+        }
+        farmer_alert = generate_farmer_alert(risk_level, language)
+        advisory = generate_advisory(disease, pest_name, weather_risk, language)
 
-            current = weather.get("current", {})
-
-            temperature = float(
-                current.get("temperature_2m", 0)
-            )
-
-            humidity = float(
-                current.get("relative_humidity_2m", 0)
-            )
-
-            rainfall = float(
-                current.get("rain", 0)
-            )
-
-            weather_risk = get_weather_risk(
-                temperature,
-                humidity,
-                rainfall
-            )
-
-        except Exception as e:
-
-            print("⚠️ Weather error:", e)
-
-
-        # =================================================
-        # 5. OVERALL RISK
-        # =================================================
-
-        risk_score, risk_level = calculate_overall_risk(
-            disease_conf,
-            pest_conf,
-            weather_risk
-        )
-
-
-        # =================================================
-        # 6. FARMER ALERT
-        # =================================================
-
-        farmer_alert = generate_farmer_alert(
-            risk_level
-        )
-
-
-        # =================================================
-        # 7. ADVISORY
-        # =================================================
-
-        advisory = get_multilingual_advisory(
-            disease,
-            pest_name,
-            weather_risk,
-            language
-        )
-
-
-        # =================================================
-        # 8. LOCATION MAP
-        # =================================================
-
-        try:
-
-            farmer_map = folium.Map(
-                location=[
-                    latitude,
-                    longitude
-                ],
-                zoom_start=13
-            )
-
-            folium.Marker(
-                [
-                    latitude,
-                    longitude
-                ],
-                popup="📍 Farmer Field Location",
-                tooltip="Farmer Location"
-            ).add_to(farmer_map)
-
+        if lat is not None and lon is not None:
+            farmer_map = folium.Map(location=[lat, lon], zoom_start=13)
+            folium.Marker([lat, lon], popup="Farmer Field Location",
+                          tooltip="Farmer Location").add_to(farmer_map)
             map_html = farmer_map._repr_html_()
+        else:
+            map_html = "<p>📍 Location map unavailable. Enter valid coordinates or allow location access.</p>"
 
-        except Exception:
-
-            map_html = (
-                "<p>📍 Location map unavailable.</p>"
-            )
-
-
-        # =================================================
-        # 9. ANALYSIS OUTPUT
-        # =================================================
-
-        analysis = f"""
-🌱 CROP HEALTH ANALYSIS
+        analysis = f"""🌱 CROP HEALTH ANALYSIS
 
 🦠 Disease:
-{disease}
+{disease.replace('_', ' ')}
 
 📊 Disease Confidence:
 {disease_conf * 100:.2f}%
@@ -520,7 +299,6 @@ def complete_analysis(img, language, latitude, longitude):
 {pest_conf * 100:.2f}%
 
 🌦️ LIVE WEATHER
-
 🌡️ Temperature: {temperature:.1f} °C
 💧 Humidity: {humidity:.1f} %
 🌧️ Rainfall: {rainfall:.1f} mm
@@ -529,838 +307,233 @@ def complete_analysis(img, language, latitude, longitude):
 {weather_risk}
 
 📊 OVERALL CROP RISK
-
 Risk Score: {risk_score}/100
 Risk Level: {risk_level}
 
 📍 FARMER LOCATION
-
-Latitude: {latitude}
-Longitude: {longitude}
+Latitude: {lat if lat is not None else 'Unavailable'}
+Longitude: {lon if lon is not None else 'Unavailable'}
 """
+        analysis = tr(analysis, language)
+        validation = tr(validation, language)
+        status = tr("✅ Analysis completed successfully.", language)
+        risk_output = tr(f"{risk_level}\nRisk Score: {risk_score}/100", language)
 
-        status = "✅ Analysis completed successfully."
+        return analysis, advisory, validation, farmer_alert, risk_output, map_html, status
 
-        return (
-            analysis,
-            advisory,
-            validation,
-            farmer_alert,
-            f"{risk_level}\nRisk Score: {risk_score}/100",
-            map_html,
-            status
-        )
+    except Exception as exc:
+        print("Complete analysis error:", repr(exc))
+        msg = tr(f"❌ Analysis failed: {exc}", language)
+        return msg, "", "", "", "", "", tr("❌ Analysis failed.", language)
 
-
-    except Exception as e:
-
-        print("❌ Complete analysis error:", e)
-
-        return (
-            f"❌ Analysis failed: {str(e)}",
-            "",
-            "",
-            "",
-            "",
-            "",
-            "❌ Analysis failed."
-        )    
-        
-
-      
-
-
-       
-              
-
-
-        
-          
-        
-
-import requests
-
-def get_weather_forecast(latitude, longitude):
-
-    url = (
-        f"https://api.open-meteo.com/v1/forecast?"
-        f"latitude={latitude}&longitude={longitude}"
-        f"&daily=temperature_2m_max,temperature_2m_min,"
-        f"precipitation_sum,rain_sum"
-        f"&forecast_days=3"
-        f"&timezone=auto"
-    )
-
-    response = requests.get(url, timeout=10)
-    data = response.json()
-
-    daily = data["daily"]
-
-    forecast = []
-
-    for i in range(len(daily["time"])):
-        forecast.append({
-            "Date": daily["time"][i],
-            "Max Temperature": daily["temperature_2m_max"][i],
-            "Min Temperature": daily["temperature_2m_min"][i],
-            "Rainfall": daily["rain_sum"][i]
-        })
-
-    return forecast
-
-
-def get_location_weather_forecast(latitude, longitude):
-
+# -------------------- WEATHER FORECAST --------------------
+def get_location_weather_forecast(latitude, longitude, language="English"):
     try:
-        latitude = float(latitude)
-        longitude = float(longitude)
-
-        forecast = get_weather_forecast(
-            latitude,
-            longitude
+        lat, lon = float(latitude), float(longitude)
+        if not (-90 <= lat <= 90 and -180 <= lon <= 180):
+            raise ValueError("Invalid latitude or longitude.")
+        response = requests.get(
+            "https://api.open-meteo.com/v1/forecast",
+            params={"latitude": lat, "longitude": lon,
+                    "daily": "temperature_2m_max,temperature_2m_min,rain_sum",
+                    "forecast_days": 3, "timezone": "auto"},
+            timeout=10
         )
-
-        output = "🌦️ 3-DAY WEATHER FORECAST\n\n"
-
-        for day in forecast:
-            output += (
-                f"📅 {day['Date']}\n"
-                f"🌡️ Max Temperature: {day['Max Temperature']} °C\n"
-                f"🌡️ Min Temperature: {day['Min Temperature']} °C\n"
-                f"🌧️ Expected Rainfall: {day['Rainfall']} mm\n\n"
+        response.raise_for_status()
+        daily = response.json()["daily"]
+        lines = ["🌦️ 3-DAY WEATHER FORECAST"]
+        for i, date in enumerate(daily["time"]):
+            lines.append(
+                f"📅 {date}\n🌡️ Max: {daily['temperature_2m_max'][i]} °C\n"
+                f"🌡️ Min: {daily['temperature_2m_min'][i]} °C\n"
+                f"🌧️ Rainfall: {daily['rain_sum'][i]} mm"
             )
+        return tr("\n\n".join(lines), language)
+    except Exception as exc:
+        return tr(f"⚠️ Weather forecast unavailable: {exc}", language)
 
-        return output
-
-    except Exception as e:
-        return f"⚠️ Weather forecast unavailable: {e}"
-
-
-# Weather forecast is called only when the farmer clicks the forecast button.\n
-# ============================================
-# 🌱 IPM + SAFE INPUT RECOMMENDATION MODULE
-# ============================================
-
+# -------------------- IPM DATABASE --------------------
 IPM_DATABASE = {
-
     "Early blight": {
-        "ipm": [
-            "Remove infected leaves and destroy them safely.",
-            "Avoid overhead irrigation.",
-            "Maintain proper spacing for good air circulation.",
-            "Rotate crops where possible."
-        ],
-        "safe_input": [
-            "Use approved fungicides only according to the product label.",
-            "Prefer bio-control options such as Trichoderma where suitable.",
-            "Follow the recommended dose and waiting period."
-        ]
+        "ipm": ["Remove infected leaves and destroy them safely.",
+                "Avoid overhead irrigation.", "Maintain proper spacing.",
+                "Rotate crops where possible."],
+        "safe_input": ["Use approved fungicides only according to the product label.",
+                       "Consider suitable biological controls such as Trichoderma.",
+                       "Follow the recommended dose and waiting period."]
     },
-
     "Late blight": {
-        "ipm": [
-            "Remove severely infected plant parts.",
-            "Avoid prolonged leaf wetness.",
-            "Improve field ventilation.",
-            "Monitor the crop closely during wet weather."
-        ],
-        "safe_input": [
-            "Use a locally approved fungicide when required.",
-            "Follow label dosage and pre-harvest interval.",
-            "Avoid unnecessary repeated chemical applications."
-        ]
+        "ipm": ["Remove severely infected plant parts.",
+                "Avoid prolonged leaf wetness.", "Improve field ventilation.",
+                "Monitor closely during wet weather."],
+        "safe_input": ["Use a locally approved fungicide when required.",
+                       "Follow label dosage and pre-harvest interval."]
     },
-
     "Powdery mildew": {
-        "ipm": [
-            "Remove heavily infected leaves.",
-            "Improve air circulation.",
-            "Avoid excessive nitrogen application.",
-            "Monitor new growth regularly."
-        ],
-        "safe_input": [
-            "Use approved sulfur-based or other registered fungicides when appropriate.",
-            "Follow the product label and crop-specific instructions."
-        ]
+        "ipm": ["Remove heavily infected leaves.", "Improve air circulation.",
+                "Avoid excessive nitrogen application.", "Monitor new growth."],
+        "safe_input": ["Use approved crop-specific fungicides when appropriate.",
+                       "Follow the product label."]
     },
-
     "Rice blast": {
-        "ipm": [
-            "Use healthy and disease-free seed.",
-            "Avoid excessive nitrogen fertilizer.",
-            "Maintain balanced irrigation.",
-            "Remove severely affected plant material."
-        ],
-        "safe_input": [
-            "Use locally approved rice-blast management products when necessary.",
-            "Follow label dosage and pre-harvest interval."
-        ]
+        "ipm": ["Use healthy and disease-free seed.", "Avoid excessive nitrogen fertilizer.",
+                "Maintain balanced irrigation.", "Remove severely affected plant material."],
+        "safe_input": ["Use locally approved rice-blast management products when necessary.",
+                       "Follow label dosage and pre-harvest interval."]
     }
 }
 
 
-def get_ipm_recommendation(disease_name):
-
-    disease_name = str(disease_name)
-
-    # Find matching disease
-    matched_key = None
-
-    for key in IPM_DATABASE:
-
-        if key.lower() in disease_name.lower():
-            matched_key = key
-            break
-
+def get_ipm_recommendation(disease_name, language="English"):
+    normalized = str(disease_name).lower().replace("_", " ")
+    matched_key = next((key for key in IPM_DATABASE if key.lower() in normalized), None)
     if matched_key is None:
-        return (
-            "🌱 IPM RECOMMENDATION\n\n"
-            "• Monitor the crop regularly.\n"
-            "• Remove severely infected plant parts if appropriate.\n"
-            "• Maintain field hygiene and proper spacing.\n"
-            "• Avoid unnecessary pesticide application.\n\n"
-            "🛡️ SAFE INPUT\n\n"
-            "Use only locally registered agricultural products "
-            "according to the label and expert recommendation."
-        )
-
-    data = IPM_DATABASE[matched_key]
-
-    output = f"🌱 IPM RECOMMENDATION — {matched_key}\n\n"
-
-    for action in data["ipm"]:
-        output += f"• {action}\n"
-
-    output += "\n🛡️ SAFE INPUT RECOMMENDATION\n\n"
-
-    for action in data["safe_input"]:
-        output += f"• {action}\n"
-
-    return output
-
-
-
-
-# ============================================
-# 🌱 CONNECT IPM TO FARMER DASHBOARD
-# ============================================
-
-def extract_disease_for_ipm(analysis_text):
-    """
-    Extract the detected disease name from the AI analysis.
-    """
-
-    text = str(analysis_text)
-
-    for disease in IPM_DATABASE:
-
-        if disease.lower() in text.lower():
-            return get_ipm_recommendation(disease)
-
-    return get_ipm_recommendation("Unknown")
-
-
-# Test with an example
-test_analysis = "Disease detected: Early blight"
-
-
-
-# ============================================
-# 🧑‍🔬 EXPERT / LAB REFERRAL MODULE
-# ============================================
-
-def generate_referral(disease_confidence, overall_risk):
-
-    try:
-        confidence = float(disease_confidence)
-    except:
-        confidence = 0.0
-
-    if confidence < 0.70:
-        return """
-🧑‍🔬 EXPERT / LAB REFERRAL
-
-⚠️ AI diagnosis confidence is low.
-
-Recommended action:
-• Take a clear photo of the affected plant.
-• Consult an agricultural extension officer.
-• Submit a plant sample to an agricultural laboratory if required.
-• Do not apply pesticides based only on the AI prediction.
-"""
-
-    if "HIGH" in str(overall_risk).upper():
-        return """
-🧑‍🔬 EXPERT / LAB REFERRAL
-
-🔴 High crop risk detected.
-
-Recommended action:
-• Contact an agricultural expert for confirmation.
-• Consider laboratory testing if the disease is unclear.
-• Follow expert advice before applying chemical inputs.
-• Continue monitoring the affected field.
-"""
-
-    return """
-🧑‍🔬 EXPERT / LAB REFERRAL
-
-✅ No immediate laboratory referral required.
-
-Continue:
-• Regular crop monitoring
-• IPM practices
-• Weather-risk monitoring
-• Follow-up observation
-"""
-
-
-# ============================================
-# CONNECT ANALYSIS → REFERRAL
-# ============================================
-
-def referral_from_analysis(analysis_text, risk_text):
-
-    import re
-
-    text = str(analysis_text)
-
-    confidence = 0.0
-
-    match = re.search(
-        r'(\d+(?:\.\d+)?)\s*%',
-        text
-    )
-
-    if match:
-        confidence = float(match.group(1)) / 100
-
-    return generate_referral(
-        confidence,
-        risk_text
-    )
-
-
-# ============================================
-# TEST
-# ============================================
-
-
-
-import os
-import re
-import pandas as pd
-import gradio as gr
-import folium
-import numpy as np
-
-REPORT_FILE = "sih_crop_health_reports.csv"
-
-
-# =========================================================
-# CONNECTED ANALYSIS
-# =========================================================
-
-def connected_analysis(img, language, latitude, longitude):
-
-    # Run your existing AI analysis
-    result = complete_analysis(
-        img,
-        language,
-        latitude,
-        longitude
-    )
-
-    analysis = result[0]
-    advisory = result[1]
-    validation = result[2]
-    farmer_alert = result[3]
-    risk_output = result[4]
-    map_html = result[5]
-    status = result[6]
-
-    # Extract important values from AI result
-    disease_match = re.search(
-        r"🦠 Disease:\s*\n(.+)",
-        analysis
-    )
-
-    disease_conf_match = re.search(
-        r"📊 Disease Confidence:\s*\n([\d.]+)%",
-        analysis
-    )
-
-    pest_match = re.search(
-        r"🐛 Pest:\s*\n(.+)",
-        analysis
-    )
-
-    pest_conf_match = re.search(
-        r"📊 Pest Confidence:\s*\n([\d.]+)%",
-        analysis
-    )
-
-    temperature_match = re.search(
-        r"🌡️ Temperature:\s*([\d.]+)",
-        analysis
-    )
-
-    humidity_match = re.search(
-        r"💧 Humidity:\s*([\d.]+)",
-        analysis
-    )
-
-    rainfall_match = re.search(
-        r"🌧️ Rainfall:\s*([\d.]+)",
-        analysis
-    )
-
-    weather_match = re.search(
-        r"⚠️ Weather Risk:\s*\n(.+)",
-        analysis
-    )
-
-    score_match = re.search(
-        r"Risk Score:\s*(\d+)/100",
-        analysis
-    )
-
-    risk_match = re.search(
-        r"Risk Level:\s*(.+)",
-        analysis
-    )
-
-    disease = (
-        disease_match.group(1)
-        if disease_match else "Unknown"
-    )
-
-    disease_conf = (
-        float(disease_conf_match.group(1))
-        if disease_conf_match else 0
-    )
-
-    pest = (
-        pest_match.group(1)
-        if pest_match else "No pest detected"
-    )
-
-    pest_conf = (
-        float(pest_conf_match.group(1))
-        if pest_conf_match else 0
-    )
-
-    temperature = (
-        float(temperature_match.group(1))
-        if temperature_match else None
-    )
-
-    humidity = (
-        float(humidity_match.group(1))
-        if humidity_match else None
-    )
-
-    rainfall = (
-        float(rainfall_match.group(1))
-        if rainfall_match else None
-    )
-
-    weather_risk = (
-        weather_match.group(1)
-        if weather_match else "Unknown"
-    )
-
-    risk_score = (
-        int(score_match.group(1))
-        if score_match else 0
-    )
-
-    risk_level = (
-        risk_match.group(1)
-        if risk_match else "Unknown"
-    )
-
-    # =====================================================
-    # SAVE COMPLETE REPORT
-    # =====================================================
-
-    new_report = pd.DataFrame([{
-        "Latitude": latitude,
-        "Longitude": longitude,
-        "Language": language,
-        "Disease": disease,
-        "Disease_Confidence": disease_conf,
-        "Pest": pest,
-        "Pest_Confidence": pest_conf,
-        "Temperature_C": temperature,
-        "Humidity_Percent": humidity,
-        "Rainfall_mm": rainfall,
-        "Weather_Risk": weather_risk,
-        "Risk_Score": risk_score,
-        "Risk_Level": risk_level,
-        "Expert_Validation": validation,
-        "Farmer_Alert": farmer_alert,
-        "Advisory": advisory
-    }])
-
-    if os.path.exists(REPORT_FILE):
-        old_reports = pd.read_csv(REPORT_FILE)
-        all_reports = pd.concat(
-            [old_reports, new_report],
-            ignore_index=True
-        )
+        text = ("🌱 IPM RECOMMENDATION\n\n• Monitor the crop regularly.\n"
+                "• Remove severely infected plant parts if appropriate.\n"
+                "• Maintain field hygiene and proper spacing.\n"
+                "• Avoid unnecessary pesticide application.\n\n"
+                "🛡️ SAFE INPUT\nUse only locally registered agricultural products "
+                "according to the label and expert recommendation.")
     else:
-        all_reports = new_report
-
-    all_reports.to_csv(
-        REPORT_FILE,
-        index=False
-    )
-
-    return (
-        analysis,
-        advisory,
-        validation,
-        farmer_alert,
-        risk_output,
-        map_html,
-        status
-    )
+        data = IPM_DATABASE[matched_key]
+        text = f"🌱 IPM RECOMMENDATION — {matched_key}\n\n"
+        text += "\n".join("• " + item for item in data["ipm"])
+        text += "\n\n🛡️ SAFE INPUT RECOMMENDATION\n\n"
+        text += "\n".join("• " + item for item in data["safe_input"])
+    return tr(text, language)
 
 
+def extract_disease_for_ipm(analysis_text, language="English"):
+    text = str(analysis_text).lower().replace("_", " ")
+    for disease in IPM_DATABASE:
+        if disease.lower() in text:
+            return get_ipm_recommendation(disease, language)
+    return get_ipm_recommendation("Unknown", language)
+
+# -------------------- CSV / REPORT HELPERS --------------------
+REPORT_COLUMNS = [
+    "Latitude", "Longitude", "Language", "Disease", "Disease_Confidence",
+    "Pest", "Pest_Confidence", "Temperature_C", "Humidity_Percent",
+    "Rainfall_mm", "Weather_Risk", "Risk_Score", "Risk_Level",
+    "Expert_Validation", "Farmer_Alert", "Advisory"
+]
+FOLLOWUP_COLUMNS = [
+    "Followup_Date", "Report_Number", "Disease", "Disease_Confidence",
+    "Original_Risk_Level", "Original_Risk_Score", "Latitude", "Longitude",
+    "Language", "Current_Crop_Condition", "Farmer_Observation", "Followup_Feedback"
+]
+FEEDBACK_COLUMNS = [
+    "Date", "Predicted Disease", "Field Confirmed", "Actual Disease", "Farmer Note"
+]
 
 
-import gradio as gr
-import pandas as pd
-from datetime import datetime
-import os
-
-REPORT_FILE = "sih_crop_health_reports.csv"
-FOLLOWUP_FILE = "sih_crop_followup.csv"
+def read_csv_safely(path, columns=None):
+    if not os.path.exists(path):
+        return pd.DataFrame(columns=columns or [])
+    try:
+        df = pd.read_csv(path)
+        if columns:
+            for col in columns:
+                if col not in df.columns:
+                    df[col] = ""
+        return df
+    except pd.errors.EmptyDataError:
+        return pd.DataFrame(columns=columns or [])
+    except Exception as exc:
+        print(f"Could not read {path}:", exc)
+        return pd.DataFrame(columns=columns or [])
 
 
 def get_reports():
-
-    if not os.path.exists(REPORT_FILE):
-        return pd.DataFrame()
-
-    return pd.read_csv(REPORT_FILE)
+    return read_csv_safely(REPORT_FILE, REPORT_COLUMNS)
 
 
+def get_report_by_number(report_number):
+    df = get_reports()
+    if df.empty:
+        raise ValueError("No previous reports are available.")
+    try:
+        number = int(report_number)
+    except (TypeError, ValueError):
+        raise ValueError("Enter a valid report number.")
+    if number < 1 or number > len(df):
+        raise ValueError(f"Report {number} does not exist. Available reports: 1 to {len(df)}.")
+    return df.iloc[number - 1]
+
+
+def connected_analysis(img, language, latitude, longitude):
+    result = complete_analysis(img, language, latitude, longitude)
+    if not LAST_ANALYSIS_DATA:
+        return result
+
+    data = LAST_ANALYSIS_DATA.copy()
+    new_report = pd.DataFrame([{
+        **data,
+        "Expert_Validation": result[2],
+        "Farmer_Alert": result[3],
+        "Advisory": result[1]
+    }])
+    old_reports = get_reports()
+    all_reports = pd.concat([old_reports, new_report], ignore_index=True)
+    all_reports.to_csv(REPORT_FILE, index=False)
+    return result
+
+# -------------------- FOLLOW-UP / FEEDBACK --------------------
 def load_previous_report(report_number):
-
-    df = get_reports()
-
-    if df.empty:
-        return (
-            "No report available",
-            "",
-            "",
-            "",
-            "",
-            "",
-            ""
-        )
-
     try:
-        index = int(report_number) - 1
-        row = df.iloc[index]
-
+        row = get_report_by_number(report_number)
         return (
-            str(row["Disease"]),
-            str(row["Disease_Confidence"]),
-            str(row["Risk_Level"]),
-            str(row["Risk_Score"]),
-            str(row["Latitude"]),
-            str(row["Longitude"]),
-            str(row["Language"])
+            str(row.get("Disease", "")), str(row.get("Disease_Confidence", "")),
+            str(row.get("Risk_Level", "")), str(row.get("Risk_Score", "")),
+            str(row.get("Latitude", "")), str(row.get("Longitude", "")),
+            str(row.get("Language", ""))
         )
-
-    except Exception as e:
-
-        return (
-            f"Error: {e}",
-            "",
-            "",
-            "",
-            "",
-            "",
-            ""
-        )
+    except Exception as exc:
+        return f"Error: {exc}", "", "", "", "", "", ""
 
 
-def save_followup(
-    report_number,
-    condition,
-    observation
-):
+def generate_followup_feedback(condition, language="English"):
+    messages = {
+        "Improving": "🟢 FOLLOW-UP STATUS\n\nCrop condition is improving.\n• Continue the advised IPM practices.\n• Continue weather-risk monitoring.\n• Observe the crop regularly.",
+        "No Change": "🟡 FOLLOW-UP STATUS\n\nNo significant change has been reported.\n• Continue monitoring the crop.\n• Follow the existing advisory.\n• Reassess after further observation.",
+        "Worsening": "🔴 FOLLOW-UP STATUS\n\nCrop condition is worsening.\n• Contact an agricultural expert.\n• Consider laboratory confirmation if required.\n• Avoid additional pesticides without proper guidance.",
+        "Recovered": "✅ FOLLOW-UP STATUS\n\nCrop recovery has been reported.\n• Continue regular crop monitoring.\n• Maintain field hygiene.\n• Record the recovery."
+    }
+    return tr(messages.get(condition, "Select the current crop condition."), language)
 
-    df = get_reports()
 
-    if df.empty:
-        return "⚠️ No previous report found."
-
+def save_followup_with_feedback(report_number, condition, observation):
     try:
-
-        index = int(report_number) - 1
-        row = df.iloc[index]
-
+        row = get_report_by_number(report_number)
+        language = str(row.get("Language", "English"))
+        feedback = generate_followup_feedback(condition, language)
         record = {
-            "Followup_Date":
-                datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-
-            "Report_Number":
-                report_number,
-
-            "Disease":
-                row["Disease"],
-
-            "Disease_Confidence":
-                row["Disease_Confidence"],
-
-            "Original_Risk_Level":
-                row["Risk_Level"],
-
-            "Original_Risk_Score":
-                row["Risk_Score"],
-
-            "Latitude":
-                row["Latitude"],
-
-            "Longitude":
-                row["Longitude"],
-
-            "Language":
-                row["Language"],
-
-            "Current_Crop_Condition":
-                condition,
-
-            "Farmer_Observation":
-                observation
+            "Followup_Date": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+            "Report_Number": int(report_number),
+            "Disease": row.get("Disease", ""),
+            "Disease_Confidence": row.get("Disease_Confidence", ""),
+            "Original_Risk_Level": row.get("Risk_Level", ""),
+            "Original_Risk_Score": row.get("Risk_Score", ""),
+            "Latitude": row.get("Latitude", ""),
+            "Longitude": row.get("Longitude", ""),
+            "Language": language,
+            "Current_Crop_Condition": condition,
+            "Farmer_Observation": observation,
+            "Followup_Feedback": feedback
         }
-
-        new_df = pd.DataFrame([record])
-
-        if os.path.exists(FOLLOWUP_FILE):
-
-            old_df = pd.read_csv(FOLLOWUP_FILE)
-
-            new_df = pd.concat(
-                [old_df, new_df],
-                ignore_index=True
-            )
-
-        new_df.to_csv(
-            FOLLOWUP_FILE,
-            index=False
-        )
-
-        return "✅ Follow-up observation saved successfully."
-
-    except Exception as e:
-
-        return f"⚠️ Error: {e}"
-
-
-
-
-def generate_followup_feedback(condition):
-
-    if condition == "Improving":
-        return """
-🟢 FOLLOW-UP STATUS
-
-Crop condition is improving.
-
-Recommended:
-• Continue the advised IPM practices.
-• Continue weather-risk monitoring.
-• Observe the crop regularly.
-"""
-
-    elif condition == "No Change":
-        return """
-🟡 FOLLOW-UP STATUS
-
-No significant change has been reported.
-
-Recommended:
-• Continue monitoring the crop.
-• Follow the existing advisory.
-• Reassess the crop after further observation.
-"""
-
-    elif condition == "Worsening":
-        return """
-🔴 FOLLOW-UP STATUS
-
-Crop condition is worsening.
-
-Recommended:
-• Contact an agricultural expert.
-• Consider laboratory confirmation if required.
-• Avoid applying additional pesticides without proper guidance.
-• Upload a new crop image for further AI analysis if available.
-"""
-
-    elif condition == "Recovered":
-        return """
-✅ FOLLOW-UP STATUS
-
-Crop recovery has been reported.
-
-Recommended:
-• Continue regular crop monitoring.
-• Maintain field hygiene.
-• Record the recovery for future AI improvement.
-"""
-
-    return "Select the current crop condition."
-
-
-
-def save_followup_with_feedback(
-    report_number,
-    condition,
-    observation
-):
-
-    df = get_reports()
-
-    if df.empty:
-        return "⚠️ No previous report found."
-
-    try:
-        index = int(report_number) - 1
-        row = df.iloc[index]
-
-        feedback = generate_followup_feedback(condition)
-
-        record = {
-            "Followup_Date":
-                datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-
-            "Report_Number":
-                report_number,
-
-            "Disease":
-                row["Disease"],
-
-            "Disease_Confidence":
-                row["Disease_Confidence"],
-
-            "Original_Risk_Level":
-                row["Risk_Level"],
-
-            "Original_Risk_Score":
-                row["Risk_Score"],
-
-            "Latitude":
-                row["Latitude"],
-
-            "Longitude":
-                row["Longitude"],
-
-            "Language":
-                row["Language"],
-
-            "Current_Crop_Condition":
-                condition,
-
-            "Farmer_Observation":
-                observation,
-
-            "Followup_Feedback":
-                feedback
-        }
-
-        new_df = pd.DataFrame([record])
-
-        if os.path.exists(FOLLOWUP_FILE):
-            old_df = pd.read_csv(FOLLOWUP_FILE)
-            new_df = pd.concat(
-                [old_df, new_df],
-                ignore_index=True
-            )
-
-        new_df.to_csv(
-            FOLLOWUP_FILE,
-            index=False
-        )
-
+        old_df = read_csv_safely(FOLLOWUP_FILE, FOLLOWUP_COLUMNS)
+        new_df = pd.concat([old_df, pd.DataFrame([record])], ignore_index=True)
+        new_df.to_csv(FOLLOWUP_FILE, index=False)
         return feedback
+    except Exception as exc:
+        return f"⚠️ Error: {exc}"
 
-    except Exception as e:
-        return f"⚠️ Error: {e}"
 
 def load_followup_history():
-
-    if not os.path.exists(FOLLOWUP_FILE):
-        return pd.DataFrame(
-            columns=[
-                "Followup_Date",
-                "Report_Number",
-                "Disease",
-                "Disease_Confidence",
-                "Original_Risk_Level",
-                "Original_Risk_Score",
-                "Latitude",
-                "Longitude",
-                "Language",
-                "Current_Crop_Condition",
-                "Farmer_Observation",
-                "Followup_Feedback"
-            ]
-        )
-
-    return pd.read_csv(FOLLOWUP_FILE)
+    return read_csv_safely(FOLLOWUP_FILE, FOLLOWUP_COLUMNS)
 
 
-
-
-def record_followup_confirmation(
-    report_number,
-    field_confirmed,
-    actual_disease="",
-    farmer_note=""
-):
-
-    df = get_reports()
-
-    if df.empty:
-        return "⚠️ No previous report found."
-
-    try:
-        index = int(report_number) - 1
-        row = df.iloc[index]
-
-        predicted_disease = str(row["Disease"])
-
-        save_ai_feedback(
-            predicted_disease=predicted_disease,
-            field_confirmed=field_confirmed,
-            actual_disease=actual_disease,
-            farmer_note=farmer_note
-        )
-
-        return "✅ Field confirmation saved for AI improvement."
-
-    except Exception as e:
-        return f"⚠️ Error: {e}"
-
-import pandas as pd
-from datetime import datetime
-
-FEEDBACK_FILE = "sih_ai_feedback.csv"
-
-def save_ai_feedback(
-    predicted_disease,
-    field_confirmed,
-    actual_disease="",
-    farmer_note=""
-):
-
+def save_ai_feedback(predicted_disease, field_confirmed, actual_disease="", farmer_note=""):
     record = {
         "Date": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
         "Predicted Disease": predicted_disease,
@@ -1368,130 +541,76 @@ def save_ai_feedback(
         "Actual Disease": actual_disease,
         "Farmer Note": farmer_note
     }
-
-    new_df = pd.DataFrame([record])
-
-    try:
-        old_df = pd.read_csv(FEEDBACK_FILE)
-        new_df = pd.concat(
-            [old_df, new_df],
-            ignore_index=True
-        )
-    except FileNotFoundError:
-        pass
-
-    new_df.to_csv(
-        FEEDBACK_FILE,
-        index=False
-    )
-
+    old_df = read_csv_safely(FEEDBACK_FILE, FEEDBACK_COLUMNS)
+    pd.concat([old_df, pd.DataFrame([record])], ignore_index=True).to_csv(FEEDBACK_FILE, index=False)
     return "✅ Field confirmation saved for AI improvement."
-# =========================================================
-# INTEGRATED DEPLOYMENT UI
-# =========================================================
-# =========================================================
-# INTEGRATED DEPLOYMENT UI
-# =========================================================
 
 
-# =========================================================
-# OFFICER DASHBOARD
-# =========================================================
-
-def officer_dashboard():
-    from sklearn.cluster import DBSCAN
-
-    df = get_reports()
-
-    if df.empty:
-        return (
-            "## 📊 Agriculture Officer Dashboard\n\n"
-            "⚠️ No farmer reports available.",
-            pd.DataFrame(),
-            "<p>📍 No location data available.</p>"
+def record_followup_confirmation(report_number, field_confirmed, actual_disease="", farmer_note=""):
+    try:
+        row = get_report_by_number(report_number)
+        return save_ai_feedback(
+            predicted_disease=row.get("Disease", "Unknown"),
+            field_confirmed=field_confirmed,
+            actual_disease=actual_disease,
+            farmer_note=farmer_note
         )
+    except Exception as exc:
+        return f"⚠️ Error: {exc}"
+
+
+def load_ai_feedback():
+    return read_csv_safely(FEEDBACK_FILE, FEEDBACK_COLUMNS)
+
+# -------------------- OFFICER DASHBOARD --------------------
+def officer_dashboard():
+    df = get_reports()
+    if df.empty:
+        return ("## 📊 Agriculture Officer Dashboard\n\n⚠️ No farmer reports available.",
+                pd.DataFrame(), "<p>📍 No location data available.</p>")
+
+    for col in ["Risk_Level", "Disease", "Pest", "Latitude", "Longitude"]:
+        if col not in df.columns:
+            df[col] = ""
 
     total = len(df)
-
-    high = len(
-        df[
-            df["Risk_Level"]
-            .astype(str)
-            .str.contains("HIGH", na=False)
-        ]
-    )
-
-    medium = len(
-        df[
-            df["Risk_Level"]
-            .astype(str)
-            .str.contains("MEDIUM", na=False)
-        ]
-    )
-
-    low = len(
-        df[
-            df["Risk_Level"]
-            .astype(str)
-            .str.contains("LOW", na=False)
-        ]
-    )
-
+    high = df["Risk_Level"].astype(str).str.contains("HIGH", case=False, na=False).sum()
+    medium = df["Risk_Level"].astype(str).str.contains("MEDIUM", case=False, na=False).sum()
+    low = df["Risk_Level"].astype(str).str.contains("LOW", case=False, na=False).sum()
     disease_counts = df["Disease"].value_counts()
+    most_disease = disease_counts.index[0] if not disease_counts.empty else "None"
 
-    most_disease = (
-        disease_counts.index[0]
-        if not disease_counts.empty
-        else "None"
-    )
-
-    map_df = df.dropna(
-        subset=["Latitude", "Longitude"]
-    ).copy()
+    map_df = df.copy()
+    map_df["Latitude"] = pd.to_numeric(map_df["Latitude"], errors="coerce")
+    map_df["Longitude"] = pd.to_numeric(map_df["Longitude"], errors="coerce")
+    map_df = map_df.dropna(subset=["Latitude", "Longitude"]).copy()
+    map_df = map_df[
+        map_df["Latitude"].between(-90, 90) &
+        map_df["Longitude"].between(-180, 180)
+    ]
 
     hotspot_count = 0
-
+    map_df["Hotspot_ID"] = -1
     if len(map_df) >= 2:
+        try:
+            from sklearn.cluster import DBSCAN
+            coords = map_df[["Latitude", "Longitude"]].values
+            labels = DBSCAN(eps=0.02, min_samples=2).fit(coords).labels_
+            map_df["Hotspot_ID"] = labels
+            hotspot_count = len(set(labels) - {-1})
+        except Exception as exc:
+            print("Hotspot clustering unavailable:", exc)
 
-        coords = map_df[
-            ["Latitude", "Longitude"]
-        ].values
-
-        clustering = DBSCAN(
-            eps=0.02,
-            min_samples=2
-        ).fit(coords)
-
-        map_df["Hotspot_ID"] = clustering.labels_
-
-        hotspot_count = len(
-            set(clustering.labels_) - {-1}
-        )
-
-    else:
-        map_df["Hotspot_ID"] = -1
-
-    officer_map = folium.Map(
-        location=[11.3410, 77.7172],
-        zoom_start=7
-    )
-
+    officer_map = folium.Map(location=[11.3410, 77.7172], zoom_start=7)
     for _, row in map_df.iterrows():
-
         folium.Marker(
-            location=[
-                row["Latitude"],
-                row["Longitude"]
-            ],
-            popup=(
-                f"Disease: {row['Disease']}<br>"
-                f"Risk: {row['Risk_Level']}<br>"
-                f"Pest: {row['Pest']}"
-            )
+            [float(row["Latitude"]), float(row["Longitude"])],
+            popup=(f"Disease: {html.escape(str(row['Disease']))}<br>"
+                   f"Risk: {html.escape(str(row['Risk_Level']))}<br>"
+                   f"Pest: {html.escape(str(row['Pest']))}")
         ).add_to(officer_map)
 
-    summary = f"""
-## 📊 Agriculture Officer Dashboard
+    summary = f"""## 📊 Agriculture Officer Dashboard
 
 **Total Farmer Reports:** {total}
 
@@ -1505,532 +624,189 @@ def officer_dashboard():
 
 📍 **Detected Hotspots:** {hotspot_count}
 """
+    return summary, df, officer_map._repr_html_()
 
-    return (
-        summary,
-        df,
-        officer_map._repr_html_()
-    )
-
-
-# =========================================================
-# FARMER LOCATION
-# =========================================================
-
+# -------------------- LOCATION BROWSER SCRIPT --------------------
 location_js = """
 async () => {
     return await new Promise((resolve) => {
-
         if (!navigator.geolocation) {
             alert("Location is not supported by this browser.");
             resolve(["", ""]);
             return;
         }
-
         navigator.geolocation.getCurrentPosition(
-            (position) => {
-
-                resolve([
-                    position.coords.latitude.toFixed(6),
-                    position.coords.longitude.toFixed(6)
-                ]);
-
-            },
-
+            (position) => resolve([
+                position.coords.latitude.toFixed(6),
+                position.coords.longitude.toFixed(6)
+            ]),
             () => {
-                alert("Location permission denied.");
+                alert("Location permission denied. Enter coordinates manually.");
                 resolve(["", ""]);
-            }
-
+            },
+            {enableHighAccuracy: true, timeout: 10000}
         );
-
     });
 }
 """
 
-
-# =========================================================
-# AI FEEDBACK DISPLAY
-# =========================================================
-
-def load_ai_feedback():
-
-    if not os.path.exists(FEEDBACK_FILE):
-        return pd.DataFrame()
-
-    return pd.read_csv(FEEDBACK_FILE)
-
-
-# =========================================================
-# MAIN GRADIO APPLICATION
-# =========================================================
-
-with gr.Blocks(
-    title="SIH Crop Health Management System"
-) as app:
-
-    gr.Markdown(
-        """
-# 🌾 AI-Powered Crop Disease & Pest Management System
-
-### Early Detection • Pest Detection • Weather Risk • Farmer Advisory
-"""
-    )
-
-
-    # =====================================================
-    # FARMER DASHBOARD
-    # =====================================================
-
-    with gr.Tab("👨‍🌾 Farmer Dashboard"):
-
-        gr.Markdown(
-            """
-## 🌱 Farmer Crop Health Analysis
-
-Upload a crop image and allow location access.
-The system will analyse disease, pest, weather risk
-and provide an agricultural advisory.
-"""
-        )
-
-        with gr.Row():
-
-            with gr.Column():
-
-                farmer_language = gr.Dropdown(
-                    choices=language_options,
-                    value="English",
-                    label="🌐 Preferred Language"
-                )
-
-                crop_image = gr.Image(
-                    type="pil",
-                    label="📷 Upload Crop Image"
-                )
-
-            with gr.Column():
-
-                latitude = gr.Textbox(
-                    label="📍 Latitude"
-                )
-
-                longitude = gr.Textbox(
-                    label="📍 Longitude"
-                )
-
-                location_button = gr.Button(
-                    "📍 Allow My Location"
-                )
-
-                location_button.click(
-                    fn=None,
-                    inputs=[],
-                    outputs=[
-                        latitude,
-                        longitude
-                    ],
-                    js=location_js
-                )
-
-
-        analyze_button = gr.Button(
-            "🔍 Analyze Crop",
-            variant="primary"
-        )
-
-
-        analysis_output = gr.Markdown(
-            label="🦠 AI Analysis"
-        )
-
-        advisory_output = gr.Markdown(
-            label="🌱 Farmer Advisory"
-        )
-
-        validation_output = gr.Markdown(
-            label="🧑‍🔬 Expert Validation"
-        )
-
-        alert_output = gr.Markdown(
-            label="🚨 Farmer Alert"
-        )
-
-        risk_output = gr.Markdown(
-            label="⚠️ Overall Crop Risk"
-        )
-
-        map_output = gr.HTML(
-            label="📍 Farmer Location"
-        )
-
-        status_output = gr.Markdown(
-            label="📊 System Status"
-        )
-
-
-        analyze_button.click(
-            fn=connected_analysis,
-            inputs=[
-                crop_image,
-                farmer_language,
-                latitude,
-                longitude
-            ],
-            outputs=[
-                analysis_output,
-                advisory_output,
-                validation_output,
-                alert_output,
-                risk_output,
-                map_output,
-                status_output
-            ],
-            concurrency_limit=1
-        )
-
-
-        # =================================================
-        # WEATHER FORECAST
-        # =================================================
-
-        gr.Markdown("---")
-
-        gr.Markdown(
-            "## 🌦️ 3-Day Weather Forecast"
-        )
-
-        forecast_button = gr.Button(
-            "🌦️ Get 3-Day Forecast"
-        )
-
-        forecast_output = gr.Markdown()
-
-        forecast_button.click(
-            fn=get_location_weather_forecast,
-            inputs=[
-                latitude,
-                longitude
-            ],
-            outputs=forecast_output
-        )
-
-
-        # =================================================
-        # IPM
-        # =================================================
-
-        gr.Markdown("---")
-
-        gr.Markdown(
-            "## 🌱 IPM & Safe Input Recommendation"
-        )
-
-        ipm_button = gr.Button(
-            "🌱 Get IPM Recommendation"
-        )
-
-        ipm_output = gr.Markdown()
-
-        ipm_button.click(
-            fn=extract_disease_for_ipm,
-            inputs=analysis_output,
-            outputs=ipm_output
-        )
-
-
-        # =================================================
-        # EXPERT / LAB REFERRAL
-        # =================================================
-
-        gr.Markdown("---")
-
-        gr.Markdown(
-            "## 🧑‍🔬 Expert / Laboratory Referral"
-        )
-
-        referral_button = gr.Button(
-            "🧑‍🔬 Check Referral Requirement"
-        )
-
-        referral_output = gr.Markdown()
-
-        referral_button.click(
-            fn=referral_from_analysis,
-            inputs=[
-                analysis_output,
-                risk_output
-            ],
-            outputs=referral_output
-        )
-
-
-    # =====================================================
-    # OFFICER DASHBOARD
-    # =====================================================
-
-    with gr.Tab("📊 Officer Dashboard"):
-
-        gr.Markdown(
-            """
-## 📊 Agriculture Officer Dashboard
-
-Monitor farmer reports, crop risks and geographical hotspots.
-"""
-        )
-
-        officer_summary = gr.Markdown()
-
-        officer_table = gr.Dataframe(
-            label="📋 Farmer Reports",
-            interactive=False
-        )
-
-        officer_map = gr.HTML(
-            label="📍 Crop Risk Hotspot Map"
-        )
-
-        refresh_officer = gr.Button(
-            "🔄 Refresh Officer Dashboard",
-            variant="primary"
-        )
-
-        refresh_officer.click(
-            fn=officer_dashboard,
-            inputs=[],
-            outputs=[
-                officer_summary,
-                officer_table,
-                officer_map
-            ]
-        )
-
-
-    # =====================================================
-    # FOLLOW-UP MONITORING
-    # =====================================================
-
-    with gr.Tab("🔄 Follow-Up Monitoring"):
-
-        gr.Markdown(
-            """
-## 🔄 Farmer Follow-Up Monitoring
-
-Select a previous farmer report and record the current crop condition.
-"""
-        )
-
-        followup_report_number = gr.Textbox(
-            label="📄 Report Number",
-            placeholder="Example: 1"
-        )
-
-        load_report_button = gr.Button(
-            "🔍 Load Previous Report"
-        )
-
-        previous_disease = gr.Textbox(
-            label="🦠 Previous Disease",
-            interactive=False
-        )
-
-        previous_confidence = gr.Textbox(
-            label="📊 Disease Confidence",
-            interactive=False
-        )
-
-        previous_risk = gr.Textbox(
-            label="⚠️ Original Risk Level",
-            interactive=False
-        )
-
-        previous_score = gr.Textbox(
-            label="📊 Original Risk Score",
-            interactive=False
-        )
-
-        previous_latitude = gr.Textbox(
-            label="📍 Latitude",
-            interactive=False
-        )
-
-        previous_longitude = gr.Textbox(
-            label="📍 Longitude",
-            interactive=False
-        )
-
-        previous_language = gr.Textbox(
-            label="🌐 Language",
-            interactive=False
-        )
-
-        load_report_button.click(
-            fn=load_previous_report,
-            inputs=followup_report_number,
-            outputs=[
-                previous_disease,
-                previous_confidence,
-                previous_risk,
-                previous_score,
-                previous_latitude,
-                previous_longitude,
-                previous_language
-            ]
-        )
-
-
-        followup_condition = gr.Dropdown(
-            choices=[
-                "Improving",
-                "No Change",
-                "Worsening",
-                "Recovered"
-            ],
-            label="🌱 Current Crop Condition"
-        )
-
-        followup_observation = gr.Textbox(
-            label="📝 Farmer Observation",
-            placeholder="Describe the current crop condition..."
-        )
-
-        followup_button = gr.Button(
-            "💾 Save Follow-Up",
-            variant="primary"
-        )
-
-        followup_result = gr.Markdown()
-
-        followup_button.click(
-            fn=save_followup_with_feedback,
-            inputs=[
-                followup_report_number,
-                followup_condition,
-                followup_observation
-            ],
-            outputs=followup_result
-        )
-
-
-    # =====================================================
-    # FIELD CONFIRMATION
-    # =====================================================
-
-    with gr.Tab("✅ Field Confirmation"):
-
-        gr.Markdown(
-            """
-## ✅ Field Confirmation
-
-Record whether the AI prediction was confirmed in the field.
-"""
-        )
-
-        confirmation_report_number = gr.Textbox(
-            label="📄 Report Number",
-            placeholder="Example: 1"
-        )
-
-        field_confirmed = gr.Dropdown(
-            choices=[
-                "Yes",
-                "No",
-                "Uncertain"
-            ],
-            label="🔍 Was the AI Prediction Confirmed?"
-        )
-
-        actual_disease = gr.Textbox(
-            label="🦠 Actual Disease",
-            placeholder="Enter confirmed disease if known"
-        )
-
-        farmer_note = gr.Textbox(
-            label="📝 Farmer / Expert Note"
-        )
-
-        confirmation_button = gr.Button(
-            "💾 Save Field Confirmation",
-            variant="primary"
-        )
-
-        confirmation_result = gr.Markdown()
-
-        confirmation_button.click(
-            fn=record_followup_confirmation,
-            inputs=[
-                confirmation_report_number,
-                field_confirmed,
-                actual_disease,
-                farmer_note
-            ],
-            outputs=confirmation_result
-        )
-
-
-    # =====================================================
-    # FOLLOW-UP HISTORY
-    # =====================================================
-
-    with gr.Tab("📚 Follow-Up History"):
-
-        gr.Markdown(
-            """
-## 📚 Follow-Up History
-"""
-        )
-
-        history_button = gr.Button(
-            "🔄 Load Follow-Up History"
-        )
-
-        history_output = gr.Dataframe(
-            interactive=False
-        )
-
-        history_button.click(
-            fn=load_followup_history,
-            inputs=[],
-            outputs=history_output
-        )
-
-
-    # =====================================================
-    # AI FEEDBACK
-    # =====================================================
-
-    with gr.Tab("🤖 AI Feedback"):
-
-        gr.Markdown(
-            """
-## 🤖 AI Field Confirmation Records
-
-These records are stored for future model improvement.
-"""
-        )
-
-        feedback_button = gr.Button(
-            "🔄 Load AI Feedback"
-        )
-
-        feedback_output = gr.Dataframe(
-            interactive=False
-        )
-
-        feedback_button.click(
-            fn=load_ai_feedback,
-            inputs=[],
-            outputs=feedback_output
-        )
-
-
-# =========================================================
-# RENDER DEPLOYMENT
-# =========================================================
+# -------------------- UI LANGUAGE UPDATE --------------------
+def update_language(language):
+    # Translate common UI labels/placeholders when the farmer changes language.
+    # Gradio tab captions remain fixed; all functional output text is translated
+    # by the callback functions using the selected language.
+    labels = [
+        "Preferred Language", "Upload Crop Image", "Latitude", "Longitude",
+        "Allow My Location", "Analyze Crop", "AI Analysis", "Farmer Advisory",
+        "Expert Validation", "Farmer Alert", "Overall Crop Risk",
+        "Farmer Location", "System Status", "Get 3-Day Forecast",
+        "IPM & Safe Input Recommendation", "Get IPM Recommendation",
+        "Check Referral Requirement", "Report Number", "Load Previous Report",
+        "Previous Disease", "Disease Confidence", "Original Risk Level",
+        "Original Risk Score", "Current Crop Condition", "Farmer Observation",
+        "Save Follow-Up", "Was the AI Prediction Confirmed?", "Actual Disease",
+        "Farmer / Expert Note", "Save Field Confirmation",
+        "Load Follow-Up History", "Load AI Feedback", "Refresh Officer Dashboard"
+    ]
+    return [tr(label, language) for label in labels]
+
+# -------------------- GRADIO APP --------------------
+with gr.Blocks(title="SIH Crop Health Management System") as app:
+    gr.Markdown("# 🌾 AI-Powered Crop Disease & Pest Management System\n\n### Early Detection • Pest Detection • Weather Risk • Farmer Advisory")
+
+    with gr.Tabs():
+        with gr.Tab("👨‍🌾 Farmer Dashboard"):
+            gr.Markdown("## 🌱 Farmer Crop Health Analysis\nUpload a crop image and allow location access. The system analyses disease, pest, weather risk and provides an agricultural advisory.")
+            with gr.Row():
+                with gr.Column():
+                    farmer_language = gr.Dropdown(choices=language_options, value="English", label="🌐 Preferred Language")
+                    crop_image = gr.Image(type="pil", label="📷 Upload Crop Image")
+                with gr.Column():
+                    latitude = gr.Textbox(label="📍 Latitude")
+                    longitude = gr.Textbox(label="📍 Longitude")
+                    location_button = gr.Button("📍 Allow My Location")
+                    location_button.click(fn=None, inputs=[], outputs=[latitude, longitude], js=location_js)
+
+            analyze_button = gr.Button("🔍 Analyze Crop", variant="primary")
+            analysis_output = gr.Markdown(label="🦠 AI Analysis")
+            advisory_output = gr.Markdown(label="🌱 Farmer Advisory")
+            validation_output = gr.Markdown(label="🧑‍🔬 Expert Validation")
+            alert_output = gr.Markdown(label="🚨 Farmer Alert")
+            risk_output = gr.Markdown(label="⚠️ Overall Crop Risk")
+            map_output = gr.HTML(label="📍 Farmer Location")
+            status_output = gr.Markdown(label="📊 System Status")
+
+            analyze_button.click(
+                fn=connected_analysis,
+                inputs=[crop_image, farmer_language, latitude, longitude],
+                outputs=[analysis_output, advisory_output, validation_output,
+                         alert_output, risk_output, map_output, status_output],
+                concurrency_limit=1
+            )
+
+            gr.Markdown("---\n## 🌦️ 3-Day Weather Forecast")
+            forecast_button = gr.Button("🌦️ Get 3-Day Forecast")
+            forecast_output = gr.Markdown()
+            forecast_button.click(
+                fn=get_location_weather_forecast,
+                inputs=[latitude, longitude, farmer_language],
+                outputs=forecast_output
+            )
+
+            gr.Markdown("---\n## 🌱 IPM & Safe Input Recommendation")
+            ipm_button = gr.Button("🌱 Get IPM Recommendation")
+            ipm_output = gr.Markdown()
+            ipm_button.click(
+                fn=extract_disease_for_ipm,
+                inputs=[analysis_output, farmer_language],
+                outputs=ipm_output
+            )
+
+            gr.Markdown("---\n## 🧑‍🔬 Expert / Laboratory Referral")
+            referral_button = gr.Button("🧑‍🔬 Check Referral Requirement")
+            referral_output = gr.Markdown()
+            referral_button.click(
+                fn=lambda a, r, lang: referral_from_display(a, r, lang),
+                inputs=[analysis_output, risk_output, farmer_language],
+                outputs=referral_output
+            )
+
+        with gr.Tab("📊 Officer Dashboard"):
+            gr.Markdown("## 📊 Agriculture Officer Dashboard\nMonitor farmer reports, crop risks and geographical hotspots.")
+            officer_summary = gr.Markdown()
+            officer_table = gr.Dataframe(label="📋 Farmer Reports", interactive=False)
+            officer_map = gr.HTML(label="📍 Crop Risk Hotspot Map")
+            refresh_officer = gr.Button("🔄 Refresh Officer Dashboard", variant="primary")
+            refresh_officer.click(fn=officer_dashboard, inputs=[],
+                                  outputs=[officer_summary, officer_table, officer_map])
+
+        with gr.Tab("🔄 Follow-Up Monitoring"):
+            gr.Markdown("## 🔄 Farmer Follow-Up Monitoring\nSelect a previous farmer report and record the current crop condition.")
+            followup_report_number = gr.Textbox(label="📄 Report Number", placeholder="Example: 1")
+            load_report_button = gr.Button("🔍 Load Previous Report")
+            previous_disease = gr.Textbox(label="🦠 Previous Disease", interactive=False)
+            previous_confidence = gr.Textbox(label="📊 Disease Confidence", interactive=False)
+            previous_risk = gr.Textbox(label="⚠️ Original Risk Level", interactive=False)
+            previous_score = gr.Textbox(label="📊 Original Risk Score", interactive=False)
+            previous_latitude = gr.Textbox(label="📍 Latitude", interactive=False)
+            previous_longitude = gr.Textbox(label="📍 Longitude", interactive=False)
+            previous_language = gr.Textbox(label="🌐 Language", interactive=False)
+            load_report_button.click(
+                fn=load_previous_report, inputs=followup_report_number,
+                outputs=[previous_disease, previous_confidence, previous_risk,
+                         previous_score, previous_latitude, previous_longitude,
+                         previous_language]
+            )
+            followup_condition = gr.Dropdown(
+                choices=["Improving", "No Change", "Worsening", "Recovered"],
+                label="🌱 Current Crop Condition"
+            )
+            followup_observation = gr.Textbox(label="📝 Farmer Observation",
+                                              placeholder="Describe the current crop condition...")
+            followup_button = gr.Button("💾 Save Follow-Up", variant="primary")
+            followup_result = gr.Markdown()
+            followup_button.click(
+                fn=save_followup_with_feedback,
+                inputs=[followup_report_number, followup_condition, followup_observation],
+                outputs=followup_result
+            )
+
+        with gr.Tab("✅ Field Confirmation"):
+            gr.Markdown("## ✅ Field Confirmation\nRecord whether the AI prediction was confirmed in the field.")
+            confirmation_report_number = gr.Textbox(label="📄 Report Number", placeholder="Example: 1")
+            field_confirmed = gr.Dropdown(choices=["Yes", "No", "Uncertain"],
+                                          label="🔍 Was the AI Prediction Confirmed?")
+            actual_disease = gr.Textbox(label="🦠 Actual Disease", placeholder="Enter confirmed disease if known")
+            farmer_note = gr.Textbox(label="📝 Farmer / Expert Note")
+            confirmation_button = gr.Button("💾 Save Field Confirmation", variant="primary")
+            confirmation_result = gr.Markdown()
+            confirmation_button.click(
+                fn=record_followup_confirmation,
+                inputs=[confirmation_report_number, field_confirmed, actual_disease, farmer_note],
+                outputs=confirmation_result
+            )
+
+        with gr.Tab("📚 Follow-Up History"):
+            gr.Markdown("## 📚 Follow-Up History")
+            history_button = gr.Button("🔄 Load Follow-Up History")
+            history_output = gr.Dataframe(interactive=False)
+            history_button.click(fn=load_followup_history, inputs=[], outputs=history_output)
+
+        with gr.Tab("🤖 AI Feedback"):
+            gr.Markdown("## 🤖 AI Field Confirmation Records\nThese records are stored for future model improvement.")
+            feedback_button = gr.Button("🔄 Load AI Feedback")
+            feedback_output = gr.Dataframe(interactive=False)
+            feedback_button.click(fn=load_ai_feedback, inputs=[], outputs=feedback_output)
+
+    gr.Markdown("---\n**Language note:** Analysis/advisory outputs are translated using an online translation service. If that service is unavailable, text falls back to English. Tab captions and some static headings remain in English.")
+
+def referral_from_display(analysis_text, risk_text, language):
+    # Use the original model confidence, not translated display text.
+    confidence = LAST_ANALYSIS_DATA.get("Disease_Confidence", 0.0)
+    risk_level = LAST_ANALYSIS_DATA.get("Risk_Level", risk_text)
+    return generate_referral(confidence, risk_level, language)
+
+# -------------------- RENDER --------------------
 PORT = int(os.environ.get("PORT", 10000))
-
-app.launch(
-    server_name="0.0.0.0",
-    server_port=PORT,
-    share=False
-)
+app.queue(default_concurrency_limit=1)
+app.launch(server_name="0.0.0.0", server_port=PORT, share=False)
