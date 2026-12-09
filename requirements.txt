@@ -9,3 +9,4 @@ numpy
 folium
 requests
 scikit-learn
+deep-translator>=1.11.4
